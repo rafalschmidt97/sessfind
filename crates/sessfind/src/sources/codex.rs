@@ -21,6 +21,11 @@ impl CodexSource {
             sessions_dir: config::codex_sessions_dir(),
         }
     }
+
+    #[cfg(test)]
+    fn with_sessions_dir(sessions_dir: PathBuf) -> Self {
+        Self { sessions_dir }
+    }
 }
 
 // Top-level JSONL event
@@ -60,6 +65,43 @@ struct ContentBlock {
     name: Option<String>,
 }
 
+fn is_zst_session_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".jsonl.zst"))
+}
+
+fn is_session_file(path: &Path) -> bool {
+    path.is_file() && (path.extension().is_some_and(|e| e == "jsonl") || is_zst_session_file(path))
+}
+
+fn fallback_session_id(path: &Path) -> String {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if let Some(stem) = name.strip_suffix(".jsonl.zst") {
+            return stem.to_string();
+        }
+        if let Some(stem) = name.strip_suffix(".jsonl") {
+            return stem.to_string();
+        }
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+fn open_session_reader(path: &Path) -> Result<Box<dyn BufRead>> {
+    let file =
+        fs::File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
+    if is_zst_session_file(path) {
+        let decoder = zstd::stream::read::Decoder::new(file)
+            .with_context(|| format!("Failed to decode zstd stream {}", path.display()))?;
+        Ok(Box::new(BufReader::new(decoder)))
+    } else {
+        Ok(Box::new(BufReader::new(file)))
+    }
+}
+
 fn find_session_files(sessions_dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for entry in WalkDir::new(sessions_dir)
@@ -67,7 +109,7 @@ fn find_session_files(sessions_dir: &Path) -> Vec<PathBuf> {
         .filter_map(|e| e.ok())
     {
         let path = entry.path();
-        if path.extension().is_some_and(|e| e == "jsonl") && path.is_file() {
+        if is_session_file(path) {
             files.push(path.to_path_buf());
         }
     }
@@ -116,8 +158,7 @@ impl SessionSource for CodexSource {
         let mut sessions = Vec::new();
 
         for file_path in find_session_files(&self.sessions_dir) {
-            let file = fs::File::open(&file_path)?;
-            let reader = BufReader::new(file);
+            let reader = open_session_reader(&file_path)?;
 
             let mut session_id = None;
             let mut cwd = None;
@@ -178,13 +219,7 @@ impl SessionSource for CodexSource {
             }
 
             // Fall back to extracting session ID from filename
-            let session_id = session_id.unwrap_or_else(|| {
-                file_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("unknown")
-                    .to_string()
-            });
+            let session_id = session_id.unwrap_or_else(|| fallback_session_id(&file_path));
 
             let metadata = fs::metadata(&file_path)?;
             let file_mtime = metadata
@@ -215,9 +250,7 @@ impl SessionSource for CodexSource {
     }
 
     fn load_messages(&self, session: &Session) -> Result<Vec<Message>> {
-        let file = fs::File::open(&session.file_path)
-            .with_context(|| format!("Failed to open {}", session.file_path))?;
-        let reader = BufReader::new(file);
+        let reader = open_session_reader(Path::new(&session.file_path))?;
         let mut messages = Vec::new();
 
         for line in reader.lines() {
@@ -385,5 +418,54 @@ mod tests {
         let event: CodexEvent = serde_json::from_str(json).unwrap();
         assert_eq!(event.event_type, "event_msg");
         // event_msg should be skipped in load_messages
+    }
+
+    #[test]
+    fn list_and_load_zstd_compressed_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let day_dir = temp.path().join("2026").join("12").join("06");
+        fs::create_dir_all(&day_dir).unwrap();
+
+        let zst_path = day_dir.join("rollout-2026-12-06-compressed.jsonl.zst");
+        let lines = [
+            r#"{"timestamp":"2026-12-06T18:03:54Z","type":"session_meta","payload":{"id":"01a24c73-5ef9-73e1-b775-43ea2262d351","cwd":"/Users/test/wedding-video"}}"#,
+            r#"{"timestamp":"2026-12-06T18:03:55Z","type":"turn_context","payload":{"model":"gpt-5.4"}}"#,
+            r#"{"timestamp":"2026-12-06T18:03:56Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Build kr-typ repo"}]}}"#,
+            r#"{"timestamp":"2026-12-06T18:04:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Created kr-typ."}]}}"#,
+        ]
+        .join("\n");
+        let compressed = zstd::stream::encode_all(lines.as_bytes(), 0).unwrap();
+        fs::write(&zst_path, compressed).unwrap();
+
+        // Non-session zst files should be ignored
+        fs::write(day_dir.join("other.txt.zst"), b"ignored").unwrap();
+
+        let source = CodexSource::with_sessions_dir(temp.path().to_path_buf());
+        let sessions = source.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        let session = &sessions[0];
+        assert_eq!(session.session_id, "01a24c73-5ef9-73e1-b775-43ea2262d351");
+        assert_eq!(session.project, "/Users/test/wedding-video");
+        assert_eq!(session.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(session.title.as_deref(), Some("Build kr-typ repo"));
+
+        let messages = source.load_messages(session).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, Role::User);
+        assert_eq!(messages[0].text, "Build kr-typ repo");
+        assert_eq!(messages[1].role, Role::Assistant);
+        assert_eq!(messages[1].text, "Created kr-typ.");
+    }
+
+    #[test]
+    fn fallback_session_id_strips_jsonl_and_zst() {
+        assert_eq!(
+            fallback_session_id(Path::new("/tmp/rollout-123.jsonl.zst")),
+            "rollout-123"
+        );
+        assert_eq!(
+            fallback_session_id(Path::new("/tmp/rollout-456.jsonl")),
+            "rollout-456"
+        );
     }
 }

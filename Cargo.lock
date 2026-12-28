@@ -2973,6 +2973,7 @@ dependencies = [
  "wait-timeout",
  "walkdir",
  "which",
+ "zstd",
 ]
 
 [[package]]

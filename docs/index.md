@@ -39,7 +39,7 @@
 | **Claude Code** | `~/.claude/projects/*/` | `claude --resume SESSION_ID` |
 | **OpenCode** | `~/.local/share/opencode/opencode.db` | `opencode --session SESSION_ID` |
 | **Cursor** | `~/.cursor/projects/*/agent-transcripts/` | `cursor PROJECT_PATH` |
-| **Codex** | `~/.codex/sessions/YYYY/MM/DD/*.jsonl` | `codex resume SESSION_ID` |
+| **Codex** | `~/.codex/sessions/YYYY/MM/DD/*.jsonl` (`.jsonl.zst`) | `codex resume SESSION_ID` |
 
 ## Quick Links
 
